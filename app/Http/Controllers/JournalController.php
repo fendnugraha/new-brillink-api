@@ -1045,43 +1045,6 @@ class JournalController extends Controller
     }
 
     /**
-     * Validasi status cabang (harus buka) dan tanggal transaksi (harus hari ini) kecuali untuk Super Admin.
-     */
-    protected function validateBranchAndDate(?User $user, Carbon $dateIssued, ?int $warehouseId = null): ?\Illuminate\Http\JsonResponse
-    {
-        if ($user?->role === 'Super Admin') {
-            return null;
-        }
-
-        $warehouseIds = array_values(array_unique(array_filter([
-            $user?->warehouse_id,
-            $warehouseId,
-        ])));
-
-        if (! empty($warehouseIds)) {
-            $closedWarehouseExists = Warehouse::whereIn('id', $warehouseIds)
-                ->where('is_open', 0)
-                ->exists();
-
-            if ($closedWarehouseExists) {
-                return response()->json([
-                    'success' => false,
-                    'message' => 'Gagal membuat transaksi. Cabang sedang ditutup.',
-                ], 400);
-            }
-        }
-
-        if (! $dateIssued->isToday()) {
-            return response()->json([
-                'success' => false,
-                'message' => 'Tidak dapat membuat transaksi selain tanggal hari ini.',
-            ], 422);
-        }
-
-        return null;
-    }
-
-    /**
      * Menghitung dan memperbarui saldo akun di tabel account_balances untuk tanggal tertentu.
      * Ini adalah replika logika dari Artisan Command UpdateAccountBalances,
      * dieksekusi secara langsung dalam controller.
