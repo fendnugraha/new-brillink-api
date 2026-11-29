@@ -33,6 +33,11 @@ class EmployeeController extends Controller
         $employees = Employee::with([
             'user.warehouse:id,name,warehouse_zone_id',
             'warningActive',
+            'warnings' => function ($q) {
+                $q->with('issuer:id,name')
+                    ->orderByDesc('issued_date')
+                    ->orderByDesc('id');
+            },
             'contact' => function ($query) {
                 $query->select('id', 'name', 'user_id', 'photo')
                     ->with(['user', 'employee_receivables_sum', 'installment_receivables_sum', 'latest_installment_receivable']);

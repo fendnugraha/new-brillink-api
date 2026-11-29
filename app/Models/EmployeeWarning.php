@@ -17,6 +17,11 @@ class EmployeeWarning extends Model
         return $this->belongsTo(Employee::class);
     }
 
+    public function issuer()
+    {
+        return $this->belongsTo(User::class, 'issued_by');
+    }
+
     protected static function booted()
     {
         static::creating(function ($model) {
