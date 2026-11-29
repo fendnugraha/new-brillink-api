@@ -3,11 +3,14 @@
 use App\Models\Account;
 use App\Models\CashFlow;
 use App\Models\ChartOfAccount;
+use App\Models\Contact;
 use App\Models\Journal;
+use App\Models\Product;
 use App\Models\User;
 use App\Models\Warehouse;
 use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\DB;
 
 uses(RefreshDatabase::class);
 
@@ -284,4 +287,203 @@ test('createMutation resolves warehouse_id from cred account when request wareho
         'description' => 'Biaya Administrasi Bank',
         'warehouse_id' => $branchWarehouse->id,
     ]);
+});
+
+test('non-Super Admin cannot create transfer, voucher, deposit, or mutation when branch is closed', function () {
+    $closedWarehouse = Warehouse::create([
+        'code' => 'BR-CLOSED',
+        'name' => 'Closed Branch',
+        'is_open' => 0,
+    ]);
+
+    $staff = User::factory()->create([
+        'warehouse_id' => $closedWarehouse->id,
+        'role' => 'Staff',
+    ]);
+
+    $product = Product::create([
+        'code' => 'VCH001',
+        'name' => 'Voucher 10GB',
+        'cost' => 10000,
+        'price' => 12000,
+    ]);
+
+    $this->actingAs($staff);
+
+    // 1. createTransfer
+    $this->postJson('/api/create-transfer', [
+        'debt_id' => $this->bankDest->id,
+        'cred_id' => $this->bankSource->id,
+        'amount' => 50000,
+        'trx_type' => 'Transfer Uang',
+        'fee_amount' => 3000,
+        'custName' => 'Budi Santoso',
+    ])->assertStatus(400)
+        ->assertJson([
+            'success' => false,
+            'message' => 'Gagal membuat transaksi. Cabang sedang ditutup.',
+        ]);
+
+    // 2. createVoucher
+    $this->postJson('/api/create-voucher', [
+        'product_id' => $product->id,
+        'qty' => 1,
+        'price' => 12000,
+    ])->assertStatus(400)
+        ->assertJson([
+            'success' => false,
+            'message' => 'Gagal membuat transaksi. Cabang sedang ditutup.',
+        ]);
+
+    // 3. createDeposit
+    $this->postJson('/api/create-deposit', [
+        'cost' => 10000,
+        'price' => 12000,
+    ])->assertStatus(400)
+        ->assertJson([
+            'success' => false,
+            'message' => 'Gagal membuat transaksi. Cabang sedang ditutup.',
+        ]);
+
+    // 4. createMutation
+    $this->postJson('/api/create-mutation', [
+        'debt_id' => $this->bankDest->id,
+        'cred_id' => $this->bankSource->id,
+        'amount' => 50000,
+        'trx_type' => 'Mutasi Kas',
+    ])->assertStatus(400)
+        ->assertJson([
+            'success' => false,
+            'message' => 'Gagal membuat transaksi. Cabang sedang ditutup.',
+        ]);
+});
+
+test('non-Super Admin cannot create transfer, voucher, deposit, or mutation on dates other than today', function () {
+    $staff = User::factory()->create([
+        'warehouse_id' => $this->warehouse->id,
+        'role' => 'Staff',
+    ]);
+
+    $product = Product::create([
+        'code' => 'VCH002',
+        'name' => 'Voucher 20GB',
+        'cost' => 20000,
+        'price' => 25000,
+    ]);
+
+    $this->actingAs($staff);
+
+    foreach ([Carbon::yesterday()->toDateTimeString(), Carbon::tomorrow()->toDateTimeString()] as $nonTodayDate) {
+        // 1. createTransfer
+        $this->postJson('/api/create-transfer', [
+            'date_issued' => $nonTodayDate,
+            'debt_id' => $this->bankDest->id,
+            'cred_id' => $this->bankSource->id,
+            'amount' => 50000,
+            'trx_type' => 'Transfer Uang',
+            'fee_amount' => 3000,
+            'custName' => 'Budi Santoso',
+        ])->assertStatus(422)
+            ->assertJson([
+                'success' => false,
+                'message' => 'Tidak dapat membuat transaksi selain tanggal hari ini.',
+            ]);
+
+        // 2. createVoucher
+        $this->postJson('/api/create-voucher', [
+            'date_issued' => $nonTodayDate,
+            'product_id' => $product->id,
+            'qty' => 1,
+            'price' => 25000,
+        ])->assertStatus(422)
+            ->assertJson([
+                'success' => false,
+                'message' => 'Tidak dapat membuat transaksi selain tanggal hari ini.',
+            ]);
+
+        // 3. createDeposit
+        $this->postJson('/api/create-deposit', [
+            'date_issued' => $nonTodayDate,
+            'cost' => 10000,
+            'price' => 12000,
+        ])->assertStatus(422)
+            ->assertJson([
+                'success' => false,
+                'message' => 'Tidak dapat membuat transaksi selain tanggal hari ini.',
+            ]);
+
+        // 4. createMutation
+        $this->postJson('/api/create-mutation', [
+            'date_issued' => $nonTodayDate,
+            'debt_id' => $this->bankDest->id,
+            'cred_id' => $this->bankSource->id,
+            'amount' => 50000,
+            'trx_type' => 'Mutasi Kas',
+        ])->assertStatus(422)
+            ->assertJson([
+                'success' => false,
+                'message' => 'Tidak dapat membuat transaksi selain tanggal hari ini.',
+            ]);
+    }
+});
+
+test('Super Admin can create transfer, voucher, deposit, and mutation when branch is closed and on non-today dates', function () {
+    $this->warehouse->update(['is_open' => 0]);
+
+    // Ensure ChartOfAccount id 9 and Contact id 1 exist for voucher & deposit
+    DB::table('chart_of_accounts')->insert([
+        'id' => 9,
+        'code' => '10100-009',
+        'name' => 'Kas Voucher & Deposit',
+        'account_id' => $this->cashAccountType->id,
+        'warehouse_id' => $this->warehouse->id,
+        'is_primary_cash' => false,
+        'st_balance' => 0,
+    ]);
+
+    DB::table('contacts')->insert([
+        'id' => 1,
+        'name' => 'General Customer',
+    ]);
+
+    $product = Product::create([
+        'code' => 'VCH003',
+        'name' => 'Voucher 50GB',
+        'cost' => 30000,
+        'price' => 35000,
+    ]);
+
+    $this->actingAs($this->user); // Super Admin
+    $yesterday = Carbon::yesterday()->toDateTimeString();
+
+    $this->postJson('/api/create-transfer', [
+        'date_issued' => $yesterday,
+        'debt_id' => $this->bankDest->id,
+        'cred_id' => $this->bankSource->id,
+        'amount' => 50000,
+        'trx_type' => 'Transfer Uang',
+        'fee_amount' => 3000,
+        'custName' => 'Budi Santoso',
+    ])->assertStatus(201);
+
+    $this->postJson('/api/create-voucher', [
+        'date_issued' => $yesterday,
+        'product_id' => $product->id,
+        'qty' => 1,
+        'price' => 35000,
+    ])->assertStatus(201);
+
+    $this->postJson('/api/create-deposit', [
+        'date_issued' => $yesterday,
+        'cost' => 10000,
+        'price' => 12000,
+    ])->assertStatus(201);
+
+    $this->postJson('/api/create-mutation', [
+        'date_issued' => $yesterday,
+        'debt_id' => $this->bankDest->id,
+        'cred_id' => $this->bankSource->id,
+        'amount' => 50000,
+        'trx_type' => 'Mutasi Kas',
+    ])->assertStatus(201);
 });

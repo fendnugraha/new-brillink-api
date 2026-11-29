@@ -16,6 +16,7 @@ use App\Models\User;
 use App\Models\Warehouse;
 use App\Notifications\SendPushNotification;
 use Carbon\Carbon;
+use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -256,24 +257,12 @@ class JournalController extends Controller
         ]);
 
         $user = auth()->user();
-
-        // 2. Cek Status Gudang
         $warehouseStatusCheck = Warehouse::find($user->warehouse_id);
-        if ($warehouseStatusCheck && $warehouseStatusCheck->is_open === 0 && $user->role !== 'Super Admin') {
-            return response()->json([
-                'success' => false,
-                'message' => 'Gagal membuat transaksi. Gudang sedang ditutup.', // Fix typo "menghapus" -> "membuat"
-            ], 400);
-        }
-
-        // 3. Parse Tanggal & Cek Validasi Backdate
         $dateIssued = $request->date_issued ? Carbon::parse($request->date_issued) : now();
 
-        if ($dateIssued->lt(Carbon::now()->startOfDay()) && $user->role !== 'Super Admin') {
-            return response()->json([
-                'success' => false,
-                'message' => 'Tidak dapat membuat jurnal sebelum tanggal sekarang.',
-            ], 422); // Diubah dari 500 ke 422
+        // 2. Cek Status Cabang & Validasi Tanggal (Harus Hari Ini kecuali Super Admin)
+        if ($errorResponse = $this->validateBranchAndDate($user, $dateIssued, $user->warehouse_id)) {
+            return $errorResponse;
         }
 
         // 4. Cek Aturan Fee Bank
@@ -355,7 +344,7 @@ class JournalController extends Controller
                             ));
                         }
                     } catch (\Throwable $notifError) {
-                        Log::error('Failed to send Super Admin fee mismatch notification: ' . $notifError->getMessage());
+                        Log::error('Failed to send Super Admin fee mismatch notification: '.$notifError->getMessage());
                     }
                 }
             }
@@ -382,10 +371,12 @@ class JournalController extends Controller
     public function createVoucher(Request $request)
     {
         $request->validate([
+            'date_issued' => 'nullable|date',
             'qty' => 'required|numeric|min:1',
             'price' => 'required|numeric|min:1',
             'product_id' => 'required',
         ], [
+            'date_issued.date' => 'Format tanggal penerbitan tidak valid.',
             'qty.required' => 'Jumlah voucher harus diisi.',
             'qty.numeric' => 'Jumlah voucher harus berupa angka.',
             'qty.min' => 'Jumlah voucher harus lebih besar dari 0.',
@@ -395,12 +386,11 @@ class JournalController extends Controller
             'product_id.required' => 'Pilih produk terlebih dahulu.',
         ]);
 
-        $warehouseStatusCheck = Warehouse::find(auth()->user()->warehouse_id);
-        if ($warehouseStatusCheck->is_open === 0 && auth()->user()->role !== 'Super Admin') {
-            return response()->json([
-                'success' => false,
-                'message' => 'Gagal menghapus journal. Gudang sedang di tutup.',
-            ], 400);
+        $user = auth()->user();
+        $dateIssued = $request->date_issued ? Carbon::parse($request->date_issued) : now();
+
+        if ($errorResponse = $this->validateBranchAndDate($user, $dateIssued, $user->warehouse_id)) {
+            return $errorResponse;
         }
 
         $journal = new Journal;
@@ -424,19 +414,19 @@ class JournalController extends Controller
         try {
             $journal->create([
                 'invoice' => $invoice,  // Menggunakan metode statis untuk invoice
-                'date_issued' => $request->date_issued ?? now(),
+                'date_issued' => $dateIssued,
                 'debt_id' => 9,
                 'cred_id' => 9,
                 'amount' => $modal,
                 'fee_amount' => $fee,
                 'trx_type' => 'Voucher & SP',
                 'description' => $description,
-                'user_id' => auth()->user()->id,
-                'warehouse_id' => auth()->user()->warehouse_id,
+                'user_id' => $user->id,
+                'warehouse_id' => $user->warehouse_id,
             ]);
 
             $sale = new Transaction([
-                'date_issued' => $request->date_issued ?? now(),
+                'date_issued' => $dateIssued,
                 'invoice' => $invoice,
                 'product_id' => $request->product_id,
                 'quantity' => -$request->qty,
@@ -444,13 +434,17 @@ class JournalController extends Controller
                 'cost' => $cost,
                 'transaction_type' => 'Sales',
                 'contact_id' => 1,
-                'warehouse_id' => auth()->user()->warehouse_id,
-                'user_id' => auth()->user()->id,
+                'warehouse_id' => $user->warehouse_id,
+                'user_id' => $user->id,
             ]);
             $sale->save();
 
             $sold = Product::find($request->product_id)->sold + $request->qty;
             Product::find($request->product_id)->update(['sold' => $sold]);
+
+            if ($dateIssued->lt(now()->startOfDay())) {
+                $this->_updateBalancesDirectly($dateIssued);
+            }
 
             DB::commit();
 
@@ -474,10 +468,12 @@ class JournalController extends Controller
     {
         $journal = new Journal;
         $request->validate([
+            'date_issued' => 'nullable|date',
             'cost' => 'required|numeric',
             'price' => 'required|numeric|gte:cost',
             // 'price' => 'required|numeric|min:' . $request->cost,
         ], [
+            'date_issued.date' => 'Format tanggal penerbitan tidak valid.',
             'cost.required' => 'Biaya deposit harus diisi.',
             'cost.numeric' => 'Biaya deposit harus berupa angka.',
             'price.required' => 'Harga deposit harus diisi.',
@@ -485,12 +481,11 @@ class JournalController extends Controller
             'price.gte' => 'Harga jual harus lebih besar atau sama dengan harga modal.',
         ]);
 
-        $warehouseStatusCheck = Warehouse::find(auth()->user()->warehouse_id);
-        if ($warehouseStatusCheck->is_open === 0 && auth()->user()->role !== 'Super Admin') {
-            return response()->json([
-                'success' => false,
-                'message' => 'Gagal menghapus journal. Gudang sedang di tutup.',
-            ], 400);
+        $user = auth()->user();
+        $dateIssued = $request->date_issued ? Carbon::parse($request->date_issued) : now();
+
+        if ($errorResponse = $this->validateBranchAndDate($user, $dateIssued, $user->warehouse_id)) {
+            return $errorResponse;
         }
 
         if ($request->cost > $request->price) {
@@ -512,16 +507,20 @@ class JournalController extends Controller
         try {
             $journal->create([
                 'invoice' => $invoice,  // Menggunakan metode statis untuk invoice
-                'date_issued' => $request->date_issued ?? now(),
+                'date_issued' => $dateIssued,
                 'debt_id' => 9,
                 'cred_id' => 9,
                 'amount' => $cost,
                 'fee_amount' => $fee,
                 'trx_type' => 'Deposit',
                 'description' => $description,
-                'user_id' => auth()->user()->id,
-                'warehouse_id' => auth()->user()->warehouse_id,
+                'user_id' => $user->id,
+                'warehouse_id' => $user->warehouse_id,
             ]);
+
+            if ($dateIssued->lt(now()->startOfDay())) {
+                $this->_updateBalancesDirectly($dateIssued);
+            }
 
             DB::commit();
 
@@ -601,13 +600,6 @@ class JournalController extends Controller
         $user = auth()->user();
         $dateIssued = $request->date_issued ? Carbon::parse($request->date_issued) : now();
 
-        if ($dateIssued->lt(now()->startOfDay()) && $user->role !== 'Super Admin') {
-            return response()->json([
-                'success' => false,
-                'message' => 'Tidak dapat membuat jurnal sebelum tanggal sekarang.',
-            ], 422);
-        }
-
         $adminFee = $isBankFeeExpense ? 0.0 : (float) ($request->admin_fee ?? 0);
         if ($adminFee > 0 && ! $bankFeeAccount) {
             return response()->json([
@@ -627,6 +619,10 @@ class JournalController extends Controller
             ?? $debt?->warehouse_id
             ?? $request->warehouse_id
             ?? $user->warehouse_id;
+
+        if ($errorResponse = $this->validateBranchAndDate($user, $dateIssued, $warehouseId)) {
+            return $errorResponse;
+        }
 
         $description = $request->description ?: 'Mutasi Kas';
         $status = ($cred && $cred->account_id === 1 && $cred->warehouse_id === 1)
@@ -1009,6 +1005,80 @@ class JournalController extends Controller
             'success' => true,
             'data' => $data,
         ], 200);
+    }
+
+    /**
+     * Validasi status cabang (harus buka) dan tanggal transaksi (harus hari ini) kecuali untuk Super Admin.
+     */
+    protected function validateBranchAndDate(?User $user, Carbon $dateIssued, ?int $warehouseId = null): ?JsonResponse
+    {
+        if ($user?->role === 'Super Admin') {
+            return null;
+        }
+
+        $warehouseIds = array_values(array_unique(array_filter([
+            $user?->warehouse_id,
+            $warehouseId,
+        ])));
+
+        if (! empty($warehouseIds)) {
+            $closedWarehouseExists = Warehouse::whereIn('id', $warehouseIds)
+                ->where('is_open', 0)
+                ->exists();
+
+            if ($closedWarehouseExists) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Gagal membuat transaksi. Cabang sedang ditutup.',
+                ], 400);
+            }
+        }
+
+        if (! $dateIssued->isToday()) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Tidak dapat membuat transaksi selain tanggal hari ini.',
+            ], 422);
+        }
+
+        return null;
+    }
+
+    /**
+     * Validasi status cabang (harus buka) dan tanggal transaksi (harus hari ini) kecuali untuk Super Admin.
+     */
+    protected function validateBranchAndDate(?User $user, Carbon $dateIssued, ?int $warehouseId = null): ?\Illuminate\Http\JsonResponse
+    {
+        if ($user?->role === 'Super Admin') {
+            return null;
+        }
+
+        $warehouseIds = array_values(array_unique(array_filter([
+            $user?->warehouse_id,
+            $warehouseId,
+        ])));
+
+        if (! empty($warehouseIds)) {
+            $closedWarehouseExists = Warehouse::whereIn('id', $warehouseIds)
+                ->where('is_open', 0)
+                ->exists();
+
+            if ($closedWarehouseExists) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Gagal membuat transaksi. Cabang sedang ditutup.',
+                ], 400);
+            }
+        }
+
+        if (! $dateIssued->isToday()) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Tidak dapat membuat transaksi selain tanggal hari ini.',
+            ], 422);
+        }
+
+        return null;
     }
 
     /**

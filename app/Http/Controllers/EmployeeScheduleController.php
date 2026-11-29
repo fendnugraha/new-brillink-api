@@ -29,6 +29,7 @@ class EmployeeScheduleController extends Controller
         }
 
         $employeeSchedules = $query->orderBy('date', 'asc')->get();
+
         return response()->json($employeeSchedules);
     }
 
@@ -45,10 +46,10 @@ class EmployeeScheduleController extends Controller
      */
     public function store(Request $request)
     {
-        if (!in_array(auth()->user()?->role, ['Super Admin', 'Administrator'])) {
+        if (! in_array(auth()->user()?->role, ['Super Admin', 'Administrator'])) {
             return response()->json([
                 'success' => false,
-                'message' => 'Hanya Super Admin dan Administrator yang dapat membuat jadwal/event.'
+                'message' => 'Hanya Super Admin dan Administrator yang dapat membuat jadwal/event.',
             ], 403);
         }
 
@@ -79,20 +80,20 @@ class EmployeeScheduleController extends Controller
 
         // Kumpulkan daftar tanggal yang akan disimpan (1 tanggal, rentang tanggal, atau multi-tanggal)
         $targetDates = [];
-        if (!empty($validated['dates']) && is_array($validated['dates'])) {
+        if (! empty($validated['dates']) && is_array($validated['dates'])) {
             foreach ($validated['dates'] as $d) {
                 $targetDates[] = Carbon::parse($d)->format('Y-m-d');
             }
         } else {
             $start = Carbon::parse($validated['date'])->startOfDay();
-            $end = !empty($validated['end_date'])
+            $end = ! empty($validated['end_date'])
                 ? Carbon::parse($validated['end_date'])->startOfDay()
                 : $start->copy();
 
             if ($start->diffInDays($end) > 62) {
                 return response()->json([
                     'success' => false,
-                    'message' => 'Rentang tanggal maksimal 62 hari dalam sekali input.'
+                    'message' => 'Rentang tanggal maksimal 62 hari dalam sekali input.',
                 ], 422);
             }
 
@@ -139,7 +140,7 @@ class EmployeeScheduleController extends Controller
         return response()->json([
             'success' => true,
             'message' => count($savedSchedules) > 1
-                ? count($savedSchedules) . ' jadwal/event berhasil disimpan.'
+                ? count($savedSchedules).' jadwal/event berhasil disimpan.'
                 : 'Jadwal/event berhasil dibuat.',
             'data' => $savedSchedules,
         ], 201);
@@ -166,6 +167,13 @@ class EmployeeScheduleController extends Controller
      */
     public function update(Request $request, EmployeeSchedule $employeeSchedule)
     {
+        if (! in_array(auth()->user()?->role, ['Super Admin', 'Administrator'])) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Hanya Super Admin dan Administrator yang dapat mengubah jadwal/event.',
+            ], 403);
+        }
+
         $validated = $request->validate([
             'employee_id' => 'nullable|exists:employees,id',
             'date' => 'required|date',
@@ -173,10 +181,11 @@ class EmployeeScheduleController extends Controller
             'type' => 'required|in:weekly_off,leave,company_event',
             'title' => 'nullable|string|max:255',
             'status' => 'required|in:pending,approved,rejected',
-            'approved_by' => 'nullable|exists:users,id'
+            'approved_by' => 'nullable|exists:users,id',
         ]);
 
         $employeeSchedule->update($validated);
+
         return response()->json($employeeSchedule);
     }
 
@@ -185,22 +194,30 @@ class EmployeeScheduleController extends Controller
      */
     public function destroy(EmployeeSchedule $employeeSchedule)
     {
-        if (!in_array(auth()->user()?->role, ['Super Admin', 'Administrator'])) {
+        if (! in_array(auth()->user()?->role, ['Super Admin', 'Administrator'])) {
             return response()->json([
                 'success' => false,
-                'message' => 'Hanya Super Admin dan Administrator yang dapat menghapus jadwal/event.'
+                'message' => 'Hanya Super Admin dan Administrator yang dapat menghapus jadwal/event.',
             ], 403);
         }
 
         $employeeSchedule->delete();
+
         return response()->json([
             'success' => true,
-            'message' => 'Jadwal/event berhasil dihapus.'
+            'message' => 'Jadwal/event berhasil dihapus.',
         ], 200);
     }
 
     public function importExcel(Request $request)
     {
+        if (! in_array(auth()->user()?->role, ['Super Admin', 'Administrator'])) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Hanya Super Admin dan Administrator yang dapat mengimport jadwal.',
+            ], 403);
+        }
+
         $request->validate([
             'schedules' => 'required|array',
             'schedules.*.employee_id' => 'nullable|exists:employees,id',
@@ -224,7 +241,7 @@ class EmployeeScheduleController extends Controller
 
         return response()->json([
             'success' => true,
-            'message' => 'Jadwal berhasil diimport ke database.'
+            'message' => 'Jadwal berhasil diimport ke database.',
         ]);
     }
 }
