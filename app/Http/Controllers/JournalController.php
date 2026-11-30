@@ -301,15 +301,16 @@ class JournalController extends Controller
 
             DB::commit();
 
-            // Kirim notifikasi ke Super Admin jika fee admin tidak sesuai standar calculateFee
+            // Kirim notifikasi ke Super Admin jika fee admin tidak sesuai standar calculateFee dan selisihnya > Rp 5.000
             if ($journal->trx_type !== 'Bank Fee') {
                 $numAmount = (float) $journal->amount;
                 $actualFee = (float) $journal->fee_amount;
                 $expectedFee = $numAmount < 10000
                     ? 0.0
                     : ($numAmount <= 100000 ? 3000.0 : ceil($numAmount / 2500000) * 5000.0);
+                $feeDiff = abs($actualFee - $expectedFee);
 
-                if ($actualFee !== $expectedFee) {
+                if ($actualFee !== $expectedFee && $feeDiff > 5000) {
                     try {
                         $superAdmins = User::where('role', 'Super Admin')->get();
                         $branchName = $warehouseStatusCheck?->name ?? 'Cabang';
@@ -317,13 +318,14 @@ class JournalController extends Controller
                         if ($superAdmins->isNotEmpty()) {
                             $notifTitle = '⚠️ Fee Admin Tidak Sesuai Standar';
                             $notifBody = sprintf(
-                                'User: %s (%s) | ID Jurnal: #%s | Nominal: Rp %s | Fee: Rp %s (Standar: Rp %s) | Ket: %s',
+                                'User: %s (%s) | ID Jurnal: #%s | Nominal: Rp %s | Fee: Rp %s (Standar: Rp %s, Selisih: Rp %s) | Ket: %s',
                                 $user->name,
                                 $branchName,
                                 $journal->id,
                                 number_format($numAmount, 0, ',', '.'),
                                 number_format($actualFee, 0, ',', '.'),
                                 number_format($expectedFee, 0, ',', '.'),
+                                number_format($feeDiff, 0, ',', '.'),
                                 $journal->description
                             );
 

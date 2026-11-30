@@ -13,17 +13,24 @@ class NotificationController extends Controller
     public function index(Request $request)
     {
         $user = $request->user();
+        $perPage = min(max((int) $request->query('per_page', 10), 5), 50);
+        $filter = $request->query('filter', 'all');
 
-        // 1. Ambil notifikasi dengan pagination (10 per halaman)
-        $notifications = $user->notifications()->paginate(10);
+        $query = match ($filter) {
+            'unread' => $user->unreadNotifications(),
+            'read'   => $user->readNotifications(),
+            default  => $user->notifications(),
+        };
 
-        // 2. Hitung berapa notifikasi yang belum dibaca (untuk badge angka)
+        $notifications = $query->paginate($perPage);
         $unreadCount = $user->unreadNotifications()->count();
+        $totalCount = $user->notifications()->count();
 
         return response()->json([
-            'success' => true,
+            'success'      => true,
             'unread_count' => $unreadCount,
-            'data' => $notifications,
+            'total_count'  => $totalCount,
+            'data'         => $notifications,
         ]);
     }
 
@@ -34,22 +41,20 @@ class NotificationController extends Controller
     {
         $user = $request->user();
 
-        // Cari notifikasi spesifik milik user
         $notification = $user->notifications()->where('id', $id)->first();
 
-        if (!$notification) {
+        if (! $notification) {
             return response()->json([
                 'success' => false,
-                'message' => 'Notifikasi tidak ditemukan'
+                'message' => 'Notifikasi tidak ditemukan',
             ], 404);
         }
 
-        // Tandai sudah dibaca
         $notification->markAsRead();
 
         return response()->json([
             'success' => true,
-            'message' => 'Notifikasi ditandai sudah dibaca'
+            'message' => 'Notifikasi ditandai sudah dibaca',
         ]);
     }
 
@@ -60,12 +65,60 @@ class NotificationController extends Controller
     {
         $user = $request->user();
 
-        // Tandai semua notifikasi yang belum dibaca sekaligus
-        $user->unreadNotifications->markAsRead();
+        $user->unreadNotifications()->update(['read_at' => now()]);
 
         return response()->json([
             'success' => true,
-            'message' => 'Semua notifikasi ditandai sudah dibaca'
+            'message' => 'Semua notifikasi ditandai sudah dibaca',
+        ]);
+    }
+
+    /**
+     * Hapus SATU notifikasi milik user
+     */
+    public function destroy(Request $request, $id)
+    {
+        $user = $request->user();
+
+        $notification = $user->notifications()->where('id', $id)->first();
+
+        if (! $notification) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Notifikasi tidak ditemukan',
+            ], 404);
+        }
+
+        $notification->delete();
+
+        return response()->json([
+            'success' => true,
+            'message' => 'Notifikasi berhasil dihapus',
+        ]);
+    }
+
+    /**
+     * Hapus SEMUA notifikasi milik user (atau hanya yang sudah dibaca jika ?only_read=1)
+     */
+    public function destroyAll(Request $request)
+    {
+        $user = $request->user();
+        $onlyRead = filter_var($request->query('only_read', false), FILTER_VALIDATE_BOOLEAN);
+
+        if ($onlyRead) {
+            $deleted = $user->readNotifications()->delete();
+
+            return response()->json([
+                'success' => true,
+                'message' => "{$deleted} notifikasi yang sudah dibaca berhasil dihapus",
+            ]);
+        }
+
+        $deleted = $user->notifications()->delete();
+
+        return response()->json([
+            'success' => true,
+            'message' => "{$deleted} notifikasi berhasil dihapus",
         ]);
     }
 }
