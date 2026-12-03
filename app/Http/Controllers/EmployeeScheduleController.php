@@ -14,7 +14,11 @@ class EmployeeScheduleController extends Controller
      */
     public function index(Request $request)
     {
-        $query = EmployeeSchedule::with('employee.contact:id,name');
+        $query = EmployeeSchedule::with([
+            'employee.contact:id,name,user_id',
+            'employee.user.warehouse:id,name,warehouse_zone_id',
+            'employee.user.warehouse.zone:id,zone_name',
+        ]);
 
         if ($request->filled('employee_id')) {
             $employeeId = (int) $request->query('employee_id');
@@ -133,7 +137,11 @@ class EmployeeScheduleController extends Controller
                 ]);
             }
 
-            $schedule->load('employee.contact:id,name');
+            $schedule->load([
+                'employee.contact:id,name,user_id',
+                'employee.user.warehouse:id,name,warehouse_zone_id',
+                'employee.user.warehouse.zone:id,zone_name',
+            ]);
             $savedSchedules[] = $schedule;
         }
 

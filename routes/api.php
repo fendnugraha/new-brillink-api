@@ -12,6 +12,7 @@ use App\Http\Controllers\CorrectionController;
 use App\Http\Controllers\DeliveryController;
 use App\Http\Controllers\EmployeeController;
 use App\Http\Controllers\EmployeeScheduleController;
+use App\Http\Controllers\EmployeeScheduleSwapController;
 use App\Http\Controllers\EmployeeWarningController;
 use App\Http\Controllers\FinanceController;
 use App\Http\Controllers\JournalController;
@@ -227,4 +228,9 @@ Route::group(['middleware' => 'auth:sanctum'], function () {
     //Employee Schedules
     Route::apiResource('employee-schedules', EmployeeScheduleController::class);
     Route::post('employee-schedules/import-excel', [EmployeeScheduleController::class, 'importExcel']);
+    Route::get('employee-schedule-swaps', [EmployeeScheduleSwapController::class, 'index']);
+    Route::post('employee-schedule-swaps', [EmployeeScheduleSwapController::class, 'store']);
+    Route::post('employee-schedule-swaps/{swap}/respond', [EmployeeScheduleSwapController::class, 'respond']);
+    Route::post('employee-schedule-swaps/{swap}/admin-respond', [EmployeeScheduleSwapController::class, 'adminRespond']);
+    Route::post('employee-schedule-swaps/{swap}/cancel', [EmployeeScheduleSwapController::class, 'cancel']);
 });
