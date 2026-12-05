@@ -14,6 +14,7 @@ use App\Models\Product;
 use App\Models\Transaction;
 use App\Models\User;
 use App\Models\Warehouse;
+use App\Models\WarehouseStock;
 use App\Notifications\SendPushNotification;
 use Carbon\Carbon;
 use Illuminate\Http\JsonResponse;
@@ -441,8 +442,34 @@ class JournalController extends Controller
             ]);
             $sale->save();
 
-            $sold = Product::find($request->product_id)->sold + $request->qty;
-            Product::find($request->product_id)->update(['sold' => $sold]);
+            $product = Product::find($request->product_id);
+            if ($product) {
+                $productLog = (int) Transaction::where('product_id', $product->id)->sum('quantity');
+                $product->update([
+                    'sold' => (int) $product->sold + (int) $request->qty,
+                    'end_stock' => (int) $product->init_stock + $productLog,
+                ]);
+
+                $whLog = (int) Transaction::where('product_id', $product->id)
+                    ->where('warehouse_id', $user->warehouse_id)
+                    ->sum('quantity');
+
+                $warehouseStock = WarehouseStock::where('warehouse_id', $user->warehouse_id)
+                    ->where('product_id', $product->id)
+                    ->first();
+
+                if ($warehouseStock) {
+                    $warehouseStock->current_stock = (int) $warehouseStock->init_stock + $whLog;
+                    $warehouseStock->save();
+                } else {
+                    WarehouseStock::create([
+                        'warehouse_id' => $user->warehouse_id,
+                        'product_id' => $product->id,
+                        'init_stock' => 0,
+                        'current_stock' => $whLog,
+                    ]);
+                }
+            }
 
             if ($dateIssued->lt(now()->startOfDay())) {
                 $this->_updateBalancesDirectly($dateIssued);

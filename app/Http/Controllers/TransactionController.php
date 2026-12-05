@@ -7,6 +7,7 @@ use App\Models\Journal;
 use App\Models\LogActivity;
 use App\Models\Product;
 use App\Models\Transaction;
+use App\Models\Warehouse;
 use App\Models\WarehouseStock;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
@@ -47,101 +48,122 @@ class TransactionController extends Controller
     public function store(Request $request)
     {
         $request->validate([
-            'cart' => 'required|array',
+            'cart' => 'required|array|min:1',
             'transaction_type' => 'required|string',
         ]);
-        $warehouseId = auth()->user()->warehouse_id;
-        $userId = auth()->user()->id;
 
-        // $modal = $this->modal * $this->quantity;
+        $user = auth()->user();
+        $warehouseId = $user->warehouse_id;
+        $userId = $user->id;
 
-        $invoice = Journal::invoice_journal();
+        $warehouseStatusCheck = Warehouse::find($warehouseId);
+        if ($warehouseStatusCheck && (int) $warehouseStatusCheck->is_open === 0 && $user->role !== 'Super Admin') {
+            return response()->json([
+                'success' => false,
+                'message' => 'Gagal menyimpan transaksi. Cabang sedang ditutup.',
+            ], 400);
+        }
+
+        $invoices = [];
 
         DB::beginTransaction();
         try {
             foreach ($request->cart as $item) {
-                $journal = new Journal();
-                $price = $item['price'] * $item['quantity'];
-                $cost = Product::find($item['id'])->cost;
-                $modal = $cost * $item['quantity'];
+                $product = Product::findOrFail($item['id']);
+                $qty = abs((int) $item['quantity']);
+                $unitPrice = (float) $item['price'];
+                $cost = (float) $product->cost;
+                $totalPrice = $unitPrice * $qty;
+                $modal = $cost * $qty;
 
-                $description = $request->transaction_type == 'Sales' ? "Penjualan Vcr & Accessories" : "Pembelian Vcr & Accessories";
-                $fee = $price - $modal;
+                $description = $request->transaction_type == 'Sales' ? 'Penjualan Vcr & Accessories' : 'Pembelian Vcr & Accessories';
+                $fee = $totalPrice - $modal;
+
+                // Buat invoice unik per baris item agar 1 Transaction berpasangan 1-ke-1 dengan 1 Journal
+                $itemInvoice = Journal::invoice_journal();
+                $invoices[] = $itemInvoice;
 
                 if ($request->transaction_type == 'Sales') {
-                    $journal->create([
-                        'invoice' => $invoice,  // Menggunakan metode statis untuk invoice
+                    Journal::create([
+                        'invoice' => $itemInvoice,
                         'date_issued' => now(),
                         'debt_id' => 9,
                         'cred_id' => 9,
                         'amount' => $modal,
                         'fee_amount' => $fee,
-                        'trx_type' => Product::find($item['id'])->category === "Voucher & SP" ? "Voucher & SP" : "Accessories",
-                        'description' => $description,
+                        'trx_type' => $product->category === 'Voucher & SP' ? 'Voucher & SP' : 'Accessories',
+                        'description' => $description.' - '.$product->name.' ('.$qty.'x)',
                         'user_id' => $userId,
-                        'warehouse_id' => $warehouseId
+                        'warehouse_id' => $warehouseId,
                     ]);
                 }
 
                 $sale = new Transaction([
                     'date_issued' => now(),
-                    'invoice' => $invoice,
-                    'product_id' => $item['id'],
-                    'quantity' => $request->transaction_type == 'Sales' ? $item['quantity'] * -1 : $item['quantity'],
-                    'price' => $request->transaction_type == 'Sales' ? $item['price'] : 0,
-                    'cost' => $request->transaction_type == 'Sales' ? $cost : $item['price'],
+                    'invoice' => $itemInvoice,
+                    'product_id' => $product->id,
+                    'quantity' => $request->transaction_type == 'Sales' ? $qty * -1 : $qty,
+                    'price' => $request->transaction_type == 'Sales' ? $unitPrice : 0,
+                    'cost' => $request->transaction_type == 'Sales' ? $cost : $unitPrice,
                     'transaction_type' => $request->transaction_type,
                     'contact_id' => 1,
                     'warehouse_id' => $warehouseId,
-                    'user_id' => $userId
+                    'user_id' => $userId,
                 ]);
                 $sale->save();
 
-                $product = Product::find($item['id']);
-                $transaction = new Transaction();
-
                 if ($request->transaction_type == 'Sales') {
-                    $sold = Product::find($item['id'])->sold + $item['quantity'];
-                    Product::find($item['id'])->update(['sold' => $sold]);
+                    $productLog = (int) Transaction::where('product_id', $product->id)->sum('quantity');
+                    $endStock = (int) $product->init_stock + $productLog;
 
-                    $product_log = $transaction->where('product_id', $product->id)->sum('quantity');
-                    $end_Stock = $product->stock + $product_log;
-                    Product::where('id', $product->id)->update([
-                        'end_Stock' => $end_Stock,
-                        // 'price' => $item['price'],
+                    $product->update([
+                        'sold' => (int) $product->sold + $qty,
+                        'end_stock' => $endStock,
                     ]);
 
-                    $updateWarehouseStock = WarehouseStock::where('warehouse_id', $warehouseId)->where('product_id', $product->id)->first();
-                    $updateCurrentStock = $transaction->where('product_id', $product->id)->where('warehouse_id', $warehouseId)->sum('quantity');
-                    if ($updateWarehouseStock) {
-                        $updateWarehouseStock->current_stock = $updateCurrentStock;
-                        $updateWarehouseStock->save();
-                    } else {
-                        $warehouseStock = new WarehouseStock();
-                        $warehouseStock->warehouse_id = $warehouseId;
-                        $warehouseStock->product_id = $product->id;
-                        $warehouseStock->init_stock = 0;
-                        $warehouseStock->current_stock = $updateCurrentStock;
+                    $whLog = (int) Transaction::where('product_id', $product->id)
+                        ->where('warehouse_id', $warehouseId)
+                        ->sum('quantity');
+
+                    $warehouseStock = WarehouseStock::where('warehouse_id', $warehouseId)
+                        ->where('product_id', $product->id)
+                        ->first();
+
+                    if ($warehouseStock) {
+                        $warehouseStock->current_stock = (int) $warehouseStock->init_stock + $whLog;
                         $warehouseStock->save();
+                    } else {
+                        WarehouseStock::create([
+                            'warehouse_id' => $warehouseId,
+                            'product_id' => $product->id,
+                            'init_stock' => 0,
+                            'current_stock' => $whLog,
+                        ]);
                     }
                 } else {
-                    Product::updateCostAndStock($item['id'], $item['quantity'], $item['quantity'], $item['price'], $warehouseId);
+                    Product::updateCostAndStock($product->id, $qty, $qty, $unitPrice, $warehouseId);
                 }
             }
 
             DB::commit();
 
+            $invoiceSummary = implode(', ', $invoices);
+
             return response()->json([
                 'success' => true,
-                'message' => $request->transaction_type == 'Sales' ? 'Penjualan Vcr & Accessories berhasil disimpan, invoice: ' . $invoice : 'Pembelian Vcr & Accessories berhasil disimpan, invoice: ' . $invoice,
-                'invoice' => $invoice
+                'message' => $request->transaction_type == 'Sales'
+                    ? 'Penjualan Vcr & Accessories berhasil disimpan, invoice: '.$invoiceSummary
+                    : 'Pembelian Vcr & Accessories berhasil disimpan, invoice: '.$invoiceSummary,
+                'invoice' => $invoices[0] ?? null,
+                'invoices' => $invoices,
             ], 201);
         } catch (\Exception $e) {
             DB::rollBack();
             Log::error($e->getMessage());
+
             return response()->json([
                 'success' => false,
-                'message' => 'Failed to create journal'
+                'message' => 'Gagal menyimpan transaksi penjualan.',
             ], 500);
         }
     }
@@ -175,58 +197,117 @@ class TransactionController extends Controller
      */
     public function destroy(string $id)
     {
-        $transaction = Transaction::find($id);
+        $transaction = Transaction::with('product')->find($id);
 
-        if (!$transaction) {
+        if (! $transaction) {
             return response()->json([
                 'success' => false,
-                'message' => 'Transaction not found'
+                'message' => 'Transaksi tidak ditemukan.',
             ], 404);
         }
-        $log = new LogActivity();
+
+        $user = auth()->user();
+        $warehouseStatusCheck = Warehouse::find($transaction->warehouse_id);
+        if ($warehouseStatusCheck && (int) $warehouseStatusCheck->is_open === 0 && $user?->role !== 'Super Admin') {
+            return response()->json([
+                'success' => false,
+                'message' => 'Gagal menghapus penjualan. Cabang sedang ditutup.',
+            ], 400);
+        }
+
+        $issued = Carbon::parse($transaction->date_issued);
+        if (! $issued->isToday() && $user?->role !== 'Super Admin') {
+            return response()->json([
+                'success' => false,
+                'message' => 'Gagal menghapus penjualan. Transaksi tanggal sebelumnya hanya dapat dihapus oleh Super Admin.',
+            ], 400);
+        }
 
         DB::beginTransaction();
         try {
-            $transaction->delete();
-            $journal = Journal::where('invoice', $transaction->invoice)->first();
-            if ($journal) {
-                $journal->delete();
-            }
-            //Update product stock
-            $product = Product::find($transaction->product_id);
-            $product_log = Transaction::where('product_id', $product->id)->sum('quantity');
-            $end_Stock = $product->stock + $product_log;
-            Product::where('id', $product->id)->update([
-                'end_Stock' => $end_Stock,
-                'sold' => $product->sold + $transaction->quantity
-            ]);
+            $product = $transaction->product ?? Product::find($transaction->product_id);
+            $productName = $product?->name ?? 'Produk #'.$transaction->product_id;
+            $qtyAbs = abs((int) $transaction->quantity);
 
-            $updateWarehouseStock = WarehouseStock::where('warehouse_id', $transaction->warehouse_id)->where('product_id', $product->id)->first();
-            if ($updateWarehouseStock) {
-                $updateWarehouseStock->current_stock -= $transaction->quantity;
-                $updateWarehouseStock->save();
+            // Cari jurnal yang persis berpasangan dengan item ini (aman walau data lama berbagi 1 invoice multi-item)
+            if ($transaction->invoice) {
+                $expectedAmount = (int) round(((float) $transaction->cost) * $qtyAbs);
+                $expectedFee = (int) round((((float) $transaction->price) - ((float) $transaction->cost)) * $qtyAbs);
+                $expectedTrxType = ($product?->category === 'Voucher & SP') ? 'Voucher & SP' : 'Accessories';
+
+                $journalCandidates = Journal::where('invoice', $transaction->invoice)
+                    ->where('warehouse_id', $transaction->warehouse_id)
+                    ->get();
+
+                $matchedJournal = $journalCandidates->first(function ($j) use ($expectedAmount, $expectedFee, $expectedTrxType) {
+                    return (int) round((float) $j->amount) === $expectedAmount
+                        && (int) round((float) $j->fee_amount) === $expectedFee
+                        && $j->trx_type === $expectedTrxType;
+                }) ?? $journalCandidates->first(function ($j) use ($expectedAmount, $expectedTrxType) {
+                    return (int) round((float) $j->amount) === $expectedAmount
+                        && $j->trx_type === $expectedTrxType;
+                }) ?? ($journalCandidates->count() === 1
+                    ? $journalCandidates->first()
+                    : Journal::where('invoice', $transaction->invoice)->first());
+
+                if ($matchedJournal) {
+                    $matchedJournal->delete();
+                }
             }
-            $qty = $transaction->quantity > 0 ? $transaction->quantity : $transaction->quantity * -1;
-            $log->create([
-                'user_id' => auth()->user()->id,
+
+            $transaction->delete();
+
+            // Sinkronisasi ulang stok produk & stok cabang setelah transaksi dihapus
+            if ($product) {
+                $productLog = (int) Transaction::where('product_id', $product->id)->sum('quantity');
+                $endStock = (int) $product->init_stock + $productLog;
+                $updatedSold = $transaction->transaction_type === 'Sales'
+                    ? max(0, (int) $product->sold - $qtyAbs)
+                    : (int) $product->sold;
+
+                $product->update([
+                    'end_stock' => $endStock,
+                    'sold' => $updatedSold,
+                ]);
+
+                $warehouseStock = WarehouseStock::where('warehouse_id', $transaction->warehouse_id)
+                    ->where('product_id', $product->id)
+                    ->first();
+
+                if ($warehouseStock) {
+                    $whLog = (int) Transaction::where('product_id', $product->id)
+                        ->where('warehouse_id', $transaction->warehouse_id)
+                        ->sum('quantity');
+                    $warehouseStock->current_stock = (int) $warehouseStock->init_stock + $whLog;
+                    $warehouseStock->save();
+                }
+            }
+
+            // Jika transaksi backdate dihapus oleh Super Admin, perbarui saldo historis
+            if ($issued->lt(Carbon::now()->startOfDay())) {
+                Journal::_updateBalancesDirectly($issued->toDateString());
+            }
+
+            LogActivity::create([
+                'user_id' => $user->id,
                 'warehouse_id' => $transaction->warehouse_id,
                 'activity' => 'Deleted Transaction',
-                'description' => 'Deleted Transaction with ID: ' . $transaction->id . ' by ' . auth()->user()->name . ' (' . $transaction->product->name . ' with quantity: ' . $qty . ')',
+                'description' => 'Deleted Transaction with ID: '.$transaction->id.' (Invoice: '.$transaction->invoice.') by '.$user->name.' ('.$productName.' with quantity: '.$qtyAbs.')',
             ]);
 
             DB::commit();
 
             return response()->json([
                 'success' => true,
-                'message' => 'Transaction deleted successfully'
+                'message' => 'Transaksi penjualan berhasil dihapus dan stok telah dikembalikan.',
             ], 200);
         } catch (\Exception $e) {
             DB::rollBack();
-            // Flash an error message
             Log::error($e->getMessage());
+
             return response()->json([
                 'success' => false,
-                'message' => 'Failed to delete transaction'
+                'message' => 'Gagal menghapus transaksi penjualan.',
             ], 500);
         }
     }
@@ -292,8 +373,9 @@ class TransactionController extends Controller
         $startDate = $startDate ? Carbon::parse($startDate)->startOfDay() : Carbon::now()->startOfDay();
         $endDate = $endDate ? Carbon::parse($endDate)->endOfDay() : Carbon::now()->endOfDay();
 
-        // 1. Ambil data detail transaksi
+        // 1. Ambil data detail transaksi penjualan
         $transactions = Transaction::with(['product', 'contact'])
+            ->where('transaction_type', 'Sales')
             ->whereBetween('date_issued', [$startDate, $endDate])
             // Menggunakan when() jauh lebih bersih dibanding if-else manual di dalam closure
             ->when($warehouse !== 'all', function ($query) use ($warehouse) {

@@ -46,10 +46,13 @@ class Product extends Model
     public static function updateStock($id, $newQty, $warehouse_id)
     {
         $product = Product::find($id);
-        $product_log = Transaction::where('product_id', $product->id)->sum('quantity');
-        $end_Stock = $product->end_stock + $newQty;
+        if (! $product) {
+            return false;
+        }
+        $product_log = (int) Transaction::where('product_id', $product->id)->sum('quantity');
+        $end_Stock = (int) $product->init_stock + $product_log;
         Product::where('id', $product->id)->update([
-            'end_Stock' => $end_Stock,
+            'end_stock' => $end_Stock,
         ]);
 
         $updateWarehouseStock = WarehouseStock::where('warehouse_id', $warehouse_id)->where('product_id', $product->id)->first();
@@ -112,18 +115,19 @@ class Product extends Model
     {
         $product = Product::find($id);
 
-        $initial_stock = $product->end_stock;
-        $initial_cost = $product->cost;
+        $initial_stock = (int) $product->end_stock;
+        $initial_cost = (float) $product->cost;
         $initTotal = $initial_stock * $initial_cost;
 
         $newTotal = $newStock * $newCost;
+        $totalDenominator = $initial_stock + $newStock;
 
-        $updatedCost = ($initTotal + $newTotal) / ($initial_stock + $newStock);
+        $updatedCost = $totalDenominator > 0 ? ($initTotal + $newTotal) / $totalDenominator : $newCost;
 
-        $product_log = Transaction::where('product_id', $product->id)->sum('quantity');
-        $end_Stock = $product->stock + $product_log;
+        $product_log = (int) Transaction::where('product_id', $product->id)->sum('quantity');
+        $end_Stock = (int) $product->init_stock + $product_log;
         Product::where('id', $product->id)->update([
-            'end_Stock' => $end_Stock,
+            'end_stock' => $end_Stock,
             'cost' => $updatedCost,
         ]);
 
