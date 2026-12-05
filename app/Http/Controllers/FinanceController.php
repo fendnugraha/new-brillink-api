@@ -256,11 +256,16 @@ class FinanceController extends Controller
 
 
         $request->validate([
-            'amount' => 'required|numeric',
-            'contact_ids' => 'required|array',
+            'amount' => 'required|numeric|min:1',
+            'contact_ids' => 'required|array|min:1',
             'contact_ids.*' => 'required|exists:contacts,id',
             'debt_id' => 'required|exists:chart_of_accounts,id',
+            'description' => 'nullable|string|max:160',
         ]);
+
+        $noteText = trim((string) ($request->description ?? '')) !== ''
+            ? 'Simpanan Karyawan - '.trim($request->description)
+            : 'Simpanan Wajib Karyawan';
 
         DB::beginTransaction();
         try {
@@ -270,7 +275,7 @@ class FinanceController extends Controller
                     'date_issued' => $dateIssued,
                     'due_date' => $dateIssued->copy()->addDays(30),
                     'invoice' => $invoice_number,
-                    'description' => "Simpanan Wajib Karyawan",
+                    'description' => $noteText,
                     'bill_amount' => $request->amount,
                     'payment_amount' => 0,
                     'payment_status' => 0,
@@ -284,7 +289,7 @@ class FinanceController extends Controller
                 Journal::create([
                     'date_issued' => $dateIssued,
                     'invoice' => $invoice_number,
-                    'description' => "Simpanan Wajib Karyawan",
+                    'description' => $noteText,
                     'debt_id' => $request->debt_id,
                     'cred_id' => ChartOfAccount::SAVING_ACCOUNT,
                     'amount' => $request->amount,
@@ -344,40 +349,49 @@ class FinanceController extends Controller
     public function destroy(string $id)
     {
         $finance = Finance::find($id);
+        if (! $finance) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Data transaksi keuangan tidak ditemukan.',
+            ], 404);
+        }
 
         $issued = Carbon::parse($finance->date_issued);
-        if (!$issued->isToday() && auth()->user()->role !== 'Super Admin' && $finance->type !== 'EmployeeReceivable') {
+        if (! $issued->isToday() && auth()->user()->role !== 'Super Admin' && $finance->finance_type !== 'EmployeeReceivable') {
             return response()->json([
+                'success' => false,
                 'status' => false,
-                'message' => 'Gagal menghapus finance. Tanggal finance tidak boleh lebih kecil dari tanggal sekarang.'
+                'message' => 'Gagal menghapus data keuangan. Transaksi tanggal sebelumnya hanya dapat dihapus oleh Super Admin.',
             ], 400);
         }
 
         $invoice = $finance->invoice;
 
         $checkData = Finance::where('invoice', $invoice)->where('finance_type', $finance->finance_type)->get();
-        // dd($checkData->count());
 
-        if ($finance->payment_status == 1) {
+        if ((int) $finance->payment_status === 1 && (int) $finance->payment_nth === 0) {
             return response()->json([
+                'success' => false,
                 'status' => false,
-                'message' => 'Pembayaran sudah dilakukan'
-            ]);
+                'message' => 'Tagihan ini sudah lunas dan tidak dapat dihapus langsung.',
+            ], 400);
         }
 
-
-        if ($finance->payment_status == 0 && $finance->payment_nth == 0 && $checkData->count() > 1) {
+        if ((int) $finance->payment_status === 0 && (int) $finance->payment_nth === 0 && $checkData->count() > 1) {
             return response()->json([
+                'success' => false,
                 'status' => false,
-                'message' => 'Sudah terjadi pembayaran'
-            ]);
+                'message' => 'Tagihan tidak dapat dihapus karena sudah memiliki riwayat cicilan/pembayaran. Hapus pembayarannya terlebih dahulu.',
+            ], 400);
         }
 
         $log = new LogActivity();
 
         DB::beginTransaction();
         try {
-            Journal::where('invoice', $invoice)->where('payment_status', $finance->payment_status)->where('payment_nth', $finance->payment_nth)->delete();
+            Journal::where('invoice', $invoice)
+                ->where('payment_nth', $finance->payment_nth)
+                ->delete();
             $finance->delete();
 
             $financeAmount = $finance->bill_amount > 0 ? $finance->bill_amount : $finance->payment_amount;
@@ -385,21 +399,24 @@ class FinanceController extends Controller
             $log->create([
                 'user_id' => auth()->user()->id,
                 'warehouse_id' => 1,
-                'activity' => $finance->finance_type . ' deleted',
-                'description' => $finance->finance_type . ' with invoice: ' . $finance->invoice . ' ' . $billOrPayment . ' amount: ' . $financeAmount . ' deleted by ' . auth()->user()->name,
+                'activity' => $finance->finance_type.' deleted',
+                'description' => $finance->finance_type.' with invoice: '.$finance->invoice.' '.$billOrPayment.' amount: '.$financeAmount.' deleted by '.auth()->user()->name,
             ]);
 
             DB::commit();
+
             return response()->json([
                 'success' => true,
-                'message' => 'Payable deleted successfully'
+                'message' => 'Data transaksi keuangan berhasil dihapus.',
             ]);
         } catch (\Throwable $th) {
             DB::rollBack();
             Log::error($th->getMessage());
+
             return response()->json([
+                'success' => false,
                 'status' => false,
-                'message' => $th->getMessage()
+                'message' => $th->getMessage(),
             ], 500);
         }
     }
@@ -445,8 +462,9 @@ class FinanceController extends Controller
         // 2. Detail Transaksi (Filtered by Date, Contact, & Finance Type)
         $finance = Finance::with([
             'contact',
-            'account',
-            'journal.cred:id,code,name' // Memuat relasi cred_id dari journal ke chart_of_accounts
+            'account:id,code,name',
+            'journal.cred:id,code,name',
+            'journal.debt:id,code,name',
         ])
             ->when($contact !== "All", function ($query) use ($contact) {
                 $query->where('contact_id', $contact);
@@ -455,7 +473,8 @@ class FinanceController extends Controller
                 $query->whereIn('finance_type', $types);
             })
             ->whereBetween('date_issued', [$start, $end])
-            ->latest('date_issued') // Sesuaikan jika field-nya date_issued
+            ->latest('date_issued')
+            ->latest('id')
             ->get();
 
         // 3. Rekap Total Per Kontak (Lifetime - Filtered by Contact & Multi Finance Type)
@@ -477,9 +496,34 @@ class FinanceController extends Controller
             ->orderBy('contacts.name')
             ->get();
 
+        // 4. Ringkasan Global per Tipe Utama (agar kartu KPI menampilkan nominal secara bersamaan)
+        $rawTypeTotals = Finance::selectRaw('
+            finance_type,
+            contact_id,
+            SUM(bill_amount) as tagihan,
+            SUM(payment_amount) as terbayar,
+            (SUM(bill_amount) - SUM(payment_amount)) as sisa
+        ')
+            ->whereIn('finance_type', ['Payable', 'Receivable', 'Saving'])
+            ->groupBy('finance_type', 'contact_id')
+            ->get();
+
+        $summaryByType = [];
+        foreach (['Payable', 'Receivable', 'Saving'] as $tKey) {
+            $rows = $rawTypeTotals->where('finance_type', $tKey);
+            $summaryByType[$tKey] = [
+                'tagihan' => (float) $rows->sum('tagihan'),
+                'terbayar' => (float) $rows->sum('terbayar'),
+                'sisa' => (float) $rows->sum('sisa'),
+                'active_contacts' => $rows->filter(fn ($r) => (float) $r->sisa > 0)->count(),
+                'total_contacts' => $rows->count(),
+            ];
+        }
+
         $data = [
             'finance' => $finance,
-            'financeGroupByContactId' => $financeGroupByContactId
+            'financeGroupByContactId' => $financeGroupByContactId,
+            'summaryByType' => $summaryByType,
         ];
 
         return new AccountResource($data, true, "Successfully fetched finances");
@@ -514,26 +558,47 @@ class FinanceController extends Controller
 
     public function storePayment(Request $request)
     {
-        $sisa = $this->getInvoiceValue(invoice: $request->invoice);
-        if ($sisa <= 0) {
-            return response()->json([
-                'success' => false,
-                'message' => 'Jumlah pembayaran melebihi sisa tagihan'
-            ], 500);
-        }
-
-        $dateIssued = $request->date_issued ? Carbon::parse($request->date_issued) : Carbon::now();
-        $finance = $this->getFinanceData(invoice: $request->invoice);
         $request->validate([
             'contact_id' => 'required|exists:contacts,id',
             'invoice' => 'required|exists:finances,invoice',
             'account_id' => 'required|exists:chart_of_accounts,id',
-            'amount' => 'required|numeric|min:0|max:' . $sisa,
-            'notes' => 'required',
+            'amount' => 'required|numeric|min:1',
+            'notes' => 'nullable|string|max:160',
+            'date_issued' => 'nullable|date',
         ]);
 
-        $payment_nth = Finance::selectRaw('MAX(payment_nth) as payment_nth')->where('invoice', $request->invoice)->first()->payment_nth + 1;
-        $payment_status = $this->getInvoiceValue(invoice: $request->invoice) == 0 ? 1 : 0;
+        $sisa = (float) $this->getInvoiceValue(invoice: $request->invoice);
+        if ($sisa <= 0) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Invoice ini sudah lunas.',
+            ], 422);
+        }
+
+        $payAmount = (float) $request->amount;
+        if ($payAmount > $sisa) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Jumlah pembayaran melebihi sisa tagihan (Rp '.number_format($sisa, 0, ',', '.').').',
+            ], 422);
+        }
+
+        $dateIssued = $request->date_issued ? Carbon::parse($request->date_issued) : Carbon::now();
+        $finance = $this->getFinanceData(invoice: $request->invoice);
+        if (! $finance) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Data tagihan induk tidak ditemukan.',
+            ], 404);
+        }
+
+        $payment_nth = ((int) Finance::where('invoice', $request->invoice)->max('payment_nth')) + 1;
+        $remainingAfter = $sisa - $payAmount;
+        $payment_status = $remainingAfter <= 0 ? 1 : 0;
+
+        $defaultNote = ($finance->finance_type === 'Receivable' ? 'Pelunasan/Cicilan Piutang ' : 'Pembayaran Hutang ')
+            .'#'.$request->invoice.' (Ke-'.$payment_nth.')';
+        $notes = trim((string) ($request->notes ?? '')) !== '' ? trim($request->notes) : $defaultNote;
 
         DB::beginTransaction();
         try {
@@ -541,9 +606,9 @@ class FinanceController extends Controller
                 'date_issued' => $dateIssued,
                 'due_date' => $finance->due_date,
                 'invoice' => $request->invoice,
-                'description' => $request->notes,
+                'description' => $notes,
                 'bill_amount' => 0,
-                'payment_amount' => $request->amount,
+                'payment_amount' => $payAmount,
                 'payment_status' => $payment_status,
                 'payment_nth' => $payment_nth,
                 'finance_type' => $finance->finance_type,
@@ -555,62 +620,70 @@ class FinanceController extends Controller
             Journal::create([
                 'date_issued' => $dateIssued,
                 'invoice' => $request->invoice,
-                'description' => $request->notes,
+                'description' => $notes,
                 'debt_id' => $finance->finance_type == 'Receivable' ? $request->account_id : $finance->chart_of_account_id,
                 'cred_id' => $finance->finance_type == 'Receivable' ? $finance->chart_of_account_id : $request->account_id,
-                'amount' => $request->amount,
+                'amount' => $payAmount,
                 'fee_amount' => 0,
                 'status' => 1,
-                'rcv_pay' => $this->getFinanceData(invoice: $request->invoice)->finance_type,
+                'rcv_pay' => $finance->finance_type,
                 'payment_status' => $payment_status,
                 'payment_nth' => $payment_nth,
                 'user_id' => Auth::user()->id,
-                'warehouse_id' => 1
+                'warehouse_id' => 1,
             ]);
 
             DB::commit();
 
             return response()->json([
                 'success' => true,
-                'message' => 'Payment created successfully'
+                'message' => 'Pembayaran berhasil dicatat.',
             ], 201);
         } catch (\Throwable $th) {
             DB::rollBack();
             Log::error($th->getMessage());
+
             return response()->json([
+                'success' => false,
                 'status' => false,
-                'message' => $th->getMessage()
+                'message' => $th->getMessage(),
             ], 500);
         }
     }
 
     public function depositWithdraw(Request $request)
     {
-        $sisa = $this->getInvoiceValue(contactId: $request->contact_id);
+        $request->validate([
+            'contact_id' => 'required|exists:contacts,id',
+            'account_id' => 'required|exists:chart_of_accounts,id',
+            'amount' => 'required|numeric|min:1',
+            'notes' => 'nullable|string|max:160',
+            'date_issued' => 'nullable|date',
+        ]);
+
+        $sisa = (float) $this->getInvoiceValue(contactId: (int) $request->contact_id, financeType: 'Saving');
         if ($sisa <= 0) {
             return response()->json([
+                'success' => false,
                 'status' => false,
-                'message' => 'Jumlah penarikan melebihi sisa tabungan'
-            ]);
+                'message' => 'Saldo tabungan kontak ini Rp 0.',
+            ], 422);
+        }
+
+        $withdrawAmount = (float) $request->amount;
+        if ($withdrawAmount > $sisa) {
+            return response()->json([
+                'success' => false,
+                'status' => false,
+                'message' => 'Jumlah penarikan melebihi sisa tabungan (Rp '.number_format($sisa, 0, ',', '.').').',
+            ], 422);
         }
 
         $dateIssued = $request->date_issued ? Carbon::parse($request->date_issued) : Carbon::now();
-        $finance = $this->getInvoiceValue(contactId: $request->contact_id);
-        $request->validate(
-            [
-                'contact_id' => 'required|exists:contacts,id',
-                'account_id' => 'required|exists:chart_of_accounts,id',
-                'amount' => 'required|numeric|min:0|max:' . $sisa,
-                'notes' => 'required',
-            ],
-            [
-                'amount.max' => 'Jumlah penarikan melebihi sisa tabungan : ' . number_format($sisa),
-            ]
-        );
-
-        $payment_nth = Finance::selectRaw('MAX(payment_nth) as payment_nth')->where('contact_id', $request->contact_id)->first()->payment_nth + 1;
-        $payment_status = $this->getInvoiceValue(contactId: $request->contact_id) == 0 ? 1 : 0;
-        $invoice_number = Finance::payment_invoice($request->contact_id);
+        $payment_nth = ((int) Finance::where('contact_id', $request->contact_id)->where('finance_type', 'Saving')->max('payment_nth')) + 1;
+        $payment_status = ($sisa - $withdrawAmount) <= 0 ? 1 : 0;
+        $invoice_number = Finance::payment_invoice((int) $request->contact_id);
+        $notes = trim((string) ($request->notes ?? '')) !== '' ? trim($request->notes) : 'Penarikan Tabungan Karyawan';
 
         DB::beginTransaction();
         try {
@@ -618,12 +691,12 @@ class FinanceController extends Controller
                 'date_issued' => $dateIssued,
                 'due_date' => $dateIssued,
                 'invoice' => $invoice_number,
-                'description' => $request->notes,
+                'description' => $notes,
                 'bill_amount' => 0,
-                'payment_amount' => $request->amount,
+                'payment_amount' => $withdrawAmount,
                 'payment_status' => $payment_status,
                 'payment_nth' => $payment_nth,
-                'finance_type' => "Saving",
+                'finance_type' => 'Saving',
                 'contact_id' => $request->contact_id,
                 'user_id' => Auth::user()->id,
                 'chart_of_account_id' => $request->account_id,
@@ -632,31 +705,33 @@ class FinanceController extends Controller
             Journal::create([
                 'date_issued' => $dateIssued,
                 'invoice' => $invoice_number,
-                'description' => $request->notes,
+                'description' => $notes,
                 'debt_id' => ChartOfAccount::SAVING_ACCOUNT,
                 'cred_id' => $request->account_id,
-                'amount' => $request->amount,
+                'amount' => $withdrawAmount,
                 'fee_amount' => 0,
                 'status' => 1,
-                'rcv_pay' => "Saving",
+                'rcv_pay' => 'Saving',
                 'payment_status' => $payment_status,
                 'payment_nth' => $payment_nth,
                 'user_id' => Auth::user()->id,
-                'warehouse_id' => 1
+                'warehouse_id' => 1,
             ]);
 
             DB::commit();
 
             return response()->json([
                 'success' => true,
-                'message' => 'Payment created successfully'
+                'message' => 'Penarikan tabungan berhasil dicatat.',
             ], 201);
         } catch (\Throwable $th) {
             DB::rollBack();
             Log::error($th->getMessage());
+
             return response()->json([
+                'success' => false,
                 'status' => false,
-                'message' => $th->getMessage()
+                'message' => $th->getMessage(),
             ], 500);
         }
     }
