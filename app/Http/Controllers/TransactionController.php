@@ -83,10 +83,12 @@ class TransactionController extends Controller
                 $itemInvoice = Journal::invoice_journal();
                 $invoices[] = $itemInvoice;
 
+                $nowWib = Carbon::now('Asia/Jakarta');
+
                 if ($request->transaction_type == 'Sales') {
                     Journal::create([
                         'invoice' => $itemInvoice,
-                        'date_issued' => now(),
+                        'date_issued' => $nowWib,
                         'debt_id' => 9,
                         'cred_id' => 9,
                         'amount' => $modal,
@@ -99,7 +101,7 @@ class TransactionController extends Controller
                 }
 
                 $sale = new Transaction([
-                    'date_issued' => now(),
+                    'date_issued' => $nowWib,
                     'invoice' => $itemInvoice,
                     'product_id' => $product->id,
                     'quantity' => $request->transaction_type == 'Sales' ? $qty * -1 : $qty,
@@ -216,7 +218,12 @@ class TransactionController extends Controller
         }
 
         $issued = Carbon::parse($transaction->date_issued);
-        if (! $issued->isToday() && $user?->role !== 'Super Admin') {
+        $todayWib = Carbon::now('Asia/Jakarta')->toDateString();
+        $isTodayTx = $issued->toDateString() === $todayWib
+            || $issued->copy()->timezone('Asia/Jakarta')->toDateString() === $todayWib
+            || $issued->isToday();
+
+        if (! $isTodayTx && $user?->role !== 'Super Admin') {
             return response()->json([
                 'success' => false,
                 'message' => 'Gagal menghapus penjualan. Transaksi tanggal sebelumnya hanya dapat dihapus oleh Super Admin.',
