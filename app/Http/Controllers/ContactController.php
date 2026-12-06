@@ -82,16 +82,35 @@ class ContactController extends Controller
     {
         $contact = Contact::findOrFail($id);
         $user = $contact->user;
+        $isPhotoOnly = $request->boolean('photo_only');
 
-        // Build aturan validasi
+        if ($isPhotoOnly) {
+            $request->validate([
+                'photo' => 'required|image|mimes:jpeg,png,jpg,gif,svg,webp|max:4096',
+            ]);
+
+            if ($contact->photo && Storage::disk('public')->exists($contact->photo)) {
+                Storage::disk('public')->delete($contact->photo);
+            }
+            $contact->photo = $request->file('photo')->store('contact', 'public');
+            $contact->save();
+
+            return response()->json([
+                'status' => 'success',
+                'message' => 'Foto profil berhasil diperbarui.',
+                'data' => $contact->fresh(['user']),
+            ]);
+        }
+
+        // Build aturan validasi email
         $emailRules = [
+            $user ? 'sometimes' : 'nullable',
             'nullable',
             'email',
             'max:100',
             Rule::unique('contacts', 'email')->ignore($contact->id),
         ];
 
-        // Jika kontak ini punya akun User, pastikan email unik juga di tabel users
         if ($user) {
             $emailRules[] = Rule::unique('users', 'email')->ignore($user->id);
         }
@@ -99,11 +118,13 @@ class ContactController extends Controller
         $request->validate(
             [
                 'name' => [
+                    'sometimes',
                     'required',
                     'string',
                     'max:60',
                     Rule::unique('contacts', 'name')->ignore($contact->id),
                 ],
+                'uname' => 'nullable|string|min:3|max:90',
                 'email' => $emailRules,
                 'phone' => [
                     'nullable',
@@ -119,44 +140,56 @@ class ContactController extends Controller
                     Rule::unique('contacts', 'telegram_chat_id')->ignore($contact->id),
                 ],
                 'address' => 'nullable|string|max:160',
-                'photo' => 'nullable|image|mimes:jpeg,png,jpg,gif,svg|max:2048'
+                'description' => 'nullable|string|max:255',
+                'photo' => 'nullable|image|mimes:jpeg,png,jpg,gif,svg,webp|max:4096',
             ],
             [
                 'name.unique' => 'Nama kontak sudah digunakan.',
                 'phone.unique' => 'Nomor telepon sudah digunakan.',
                 'email.unique' => 'Email sudah digunakan oleh kontak atau akun pengguna lain.',
-                'telegram_chat_id.unique' => 'ID obrolan Telegram sudah digunakan.'
+                'telegram_chat_id.unique' => 'ID obrolan Telegram sudah digunakan.',
             ]
         );
 
-        $newEmail = $request->input('email');
-        $emailChanged = $contact->email !== $newEmail; // Cek apakah email berubah
+        // 1. Update hanya kolom Kontak yang dikirim pada request
+        if ($request->has('name') && $request->filled('name')) {
+            $contact->name = $request->input('name');
+        }
+        if ($request->has('email')) {
+            $contact->email = $request->input('email');
+        }
+        if ($request->has('phone')) {
+            $contact->phone = $request->input('phone');
+        }
+        if ($request->has('address')) {
+            $contact->address = $request->input('address');
+        }
+        if ($request->has('telegram_chat_id')) {
+            $contact->telegram_chat_id = $request->input('telegram_chat_id');
+        }
+        if ($request->has('description')) {
+            $contact->description = $request->input('description');
+        }
 
-        // 1. Update data kolom teks Kontak
-        $contact->email = $newEmail;
-        $contact->name = $request->input('name');
-        $contact->phone = $request->input('phone');
-        $contact->address = $request->input('address');
-        $contact->telegram_chat_id = $request->input('telegram_chat_id');
-
-        // 2. Update relasi User (jika kontak memiliki akun User)
+        // 2. Update relasi User secara aman (jangan pernah menimpa kolom NOT NULL dengan null)
         if ($user) {
-            $userData = [
-                'name' => $request->input('uname'),
-                'email' => $newEmail,
-            ];
+            $userData = [];
 
-            // Jika email berubah, reset verifikasi email
-            if ($emailChanged) {
-                $userData['email_verified_at'] = null;
+            if ($request->filled('uname')) {
+                $userData['name'] = $request->input('uname');
             }
 
-            $user->update($userData);
+            if ($request->filled('email')) {
+                $newEmail = $request->input('email');
+                if ($user->email !== $newEmail) {
+                    $userData['email'] = $newEmail;
+                    $userData['email_verified_at'] = null;
+                }
+            }
 
-            // (Opsional) Kirim ulang email verifikasi jika email berubah
-            // if ($emailChanged && $newEmail) {
-            //     $user->sendEmailVerificationNotification();
-            // }
+            if (! empty($userData)) {
+                $user->update($userData);
+            }
         }
 
         // 3. Handle Upload Photo
@@ -172,7 +205,7 @@ class ContactController extends Controller
         return response()->json([
             'status' => 'success',
             'message' => 'Contact updated successfully',
-            'data' => $contact->fresh(['user']) // Mengembalikan data kontak beserta relasi user
+            'data' => $contact->fresh(['user']),
         ]);
     }
 

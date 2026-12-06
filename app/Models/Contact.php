@@ -17,9 +17,11 @@ class Contact extends Model
     {
         static::deleting(function (Contact $contact) {
             if ($contact->photo) {
-                // Hapus berkas dari disk 'public'
-                if (Storage::disk('public')->exists('contact/' . $contact->photo)) {
-                    Storage::disk('public')->delete('contact/' . $contact->photo);
+                $path = str_starts_with($contact->photo, 'contact/')
+                    ? $contact->photo
+                    : 'contact/'.$contact->photo;
+                if (Storage::disk('public')->exists($path)) {
+                    Storage::disk('public')->delete($path);
                 }
             }
         });
