@@ -27,20 +27,25 @@ class Product extends Model
 
     public static function newCode($category)
     {
-        $lastCode = Product::select(DB::raw('MAX(RIGHT(code,4)) AS lastCode'))
-            ->where('category', $category)
-            ->get();
+        $categoryModel = ProductCategory::where('name', $category)->first();
+        $prefix = $categoryModel?->prefix
+            ?: strtoupper(substr(preg_replace('/[^A-Za-z]/', '', (string) $category) ?: 'PRD', 0, 3));
 
-        $lastCode = $lastCode[0]->lastCode;
-        if ($lastCode != null) {
-            $kd = $lastCode + 1;
-        } else {
-            $kd = "0001";
+        $prefixLen = strlen($prefix);
+        $existingCodes = Product::where('code', 'like', $prefix.'%')
+            ->pluck('code');
+
+        $maxNum = 0;
+        foreach ($existingCodes as $code) {
+            $suffix = substr((string) $code, $prefixLen);
+            if (is_numeric($suffix)) {
+                $maxNum = max($maxNum, (int) $suffix);
+            }
         }
 
-        $category_slug = ProductCategory::where('name', $category)->first();
+        $kd = $maxNum + 1;
 
-        return $category_slug->prefix . '' . \sprintf("%04s", $kd);
+        return $prefix.\sprintf('%04d', $kd);
     }
 
     public static function updateStock($id, $newQty, $warehouse_id)
