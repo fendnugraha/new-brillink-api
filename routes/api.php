@@ -98,6 +98,7 @@ Route::group(['middleware' => 'auth:sanctum'], function () {
     Route::put('update-account-limit/{id}', [ChartOfAccountController::class, 'updateAccountLimit']);
     Route::put('update-account-limit-batch', [ChartOfAccountController::class, 'updateAccountLimitBatch']);
 
+    Route::post('products/import-stock-opname', [ProductController::class, 'importStockOpname']);
     Route::apiResource('products', ProductController::class);
     Route::apiResource('product-categories', ProductCategoryController::class);
     Route::get('get-all-products', [ProductController::class, 'getAllProducts']);

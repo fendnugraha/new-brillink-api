@@ -173,4 +173,103 @@ class ProductController extends Controller
 
         return new AccountResource($products, true, 'Successfully fetched products');
     }
+
+    public function importStockOpname(Request $request)
+    {
+        $validated = $request->validate([
+            'items' => 'required|array|min:1|max:2000',
+            'items.*.product_id' => 'required|integer|exists:products,id',
+            'items.*.stock' => 'required|integer',
+            'only_changed' => 'nullable|boolean',
+            'note' => 'nullable|string|max:160',
+        ]);
+
+        // Deduplikasi jika ada product_id ganda pada file Excel (ambil baris terakhir)
+        $itemsByProductId = [];
+        foreach ($validated['items'] as $row) {
+            $itemsByProductId[(int) $row['product_id']] = (int) $row['stock'];
+        }
+
+        $productIds = array_keys($itemsByProductId);
+        $products = Product::whereIn('id', $productIds)->get()->keyBy('id');
+
+        // Hitung akumulasi transaksi per produk dalam 1 query agar bebas N+1
+        $txSums = Transaction::whereIn('product_id', $productIds)
+            ->selectRaw('product_id, SUM(quantity) as total_qty')
+            ->groupBy('product_id')
+            ->pluck('total_qty', 'product_id');
+
+        $updatedCount = 0;
+        $unchangedCount = 0;
+        $diffSummaries = [];
+
+        DB::transaction(function () use (
+            $itemsByProductId,
+            $products,
+            $txSums,
+            $validated,
+            &$updatedCount,
+            &$unchangedCount,
+            &$diffSummaries
+        ) {
+            foreach ($itemsByProductId as $productId => $targetEndStock) {
+                $product = $products->get($productId);
+                if (! $product) {
+                    continue;
+                }
+
+                $oldEndStock = (int) $product->end_stock;
+                $productLog = (int) ($txSums[$productId] ?? 0);
+                $adjustedInitStock = $targetEndStock - $productLog;
+
+                if ($oldEndStock === $targetEndStock && (int) $product->init_stock === $adjustedInitStock) {
+                    $unchangedCount++;
+                    continue;
+                }
+
+                $product->update([
+                    'init_stock' => $adjustedInitStock,
+                    'end_stock' => $targetEndStock,
+                ]);
+
+                if ($oldEndStock !== $targetEndStock) {
+                    $updatedCount++;
+                    $diff = $targetEndStock - $oldEndStock;
+                    $diffLabel = $diff > 0 ? '+'.$diff : (string) $diff;
+                    if (count($diffSummaries) < 8) {
+                        $diffSummaries[] = $product->name.' ('.$oldEndStock.' -> '.$targetEndStock.' ['.$diffLabel.'])';
+                    }
+                } else {
+                    $unchangedCount++;
+                }
+            }
+
+            if ($updatedCount > 0 && auth()->user()) {
+                $noteSuffix = ! empty($validated['note']) ? ' | Catatan: '.trim($validated['note']) : '';
+                $sampleText = implode(', ', $diffSummaries);
+                if ($updatedCount > count($diffSummaries)) {
+                    $sampleText .= ', +'.($updatedCount - count($diffSummaries)).' produk lainnya';
+                }
+
+                LogActivity::create([
+                    'user_id' => auth()->id(),
+                    'warehouse_id' => auth()->user()->warehouse_id ?? 1,
+                    'activity' => 'Stock Opname Import',
+                    'description' => 'Import Stock Opname oleh '.auth()->user()->name.' ('.$updatedCount.' produk berubah): '.$sampleText.$noteSuffix,
+                ]);
+            }
+        });
+
+        return response()->json([
+            'success' => true,
+            'message' => $updatedCount > 0
+                ? 'Stock Opname berhasil disimpan: '.$updatedCount.' produk diperbarui'.($unchangedCount > 0 ? ' ('.$unchangedCount.' produk tetap).' : '.')
+                : 'Stock Opname selesai: tidak ada perubahan jumlah stok dari data sistem.',
+            'data' => [
+                'updated_count' => $updatedCount,
+                'unchanged_count' => $unchangedCount,
+                'total_processed' => count($itemsByProductId),
+            ],
+        ], 200);
+    }
 }
