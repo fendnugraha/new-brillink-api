@@ -346,10 +346,9 @@ class ChartOfAccountController extends Controller
         return new AccountResource($chartOfAccounts, true, "Successfully fetched chart of accounts");
     }
 
-    public function getCashBankBalance(int $warehouse, string $endDate)
+    public function getCashBankBalance(string|int $warehouse, string $endDate)
     {
         $endDate = $endDate ? Carbon::parse($endDate)->endOfDay() : Carbon::now()->endOfDay();
-        $previousDate = Carbon::parse($endDate)->subDays()->toDateString();
 
         $chartOfAccounts = Journal::balancesByWarehouse($warehouse, $endDate);
 

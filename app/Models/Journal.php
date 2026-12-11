@@ -326,10 +326,16 @@ class Journal extends Model
         $endDate = $endDate ? Carbon::parse($endDate)->endOfDay() : Carbon::now()->endOfDay();
         $previousDate = $endDate->copy()->subDay()->toDateString();
 
-        $chartOfAccounts = ChartOfAccount::with(['account:status,id', 'limit'])
+        $chartOfAccounts = ChartOfAccount::with(['account:status,id', 'limit', 'warehouse:id,code,name,status,is_open'])
             ->when($warehouseId !== 'all', function ($query) use ($warehouseId) {
                 $query->where('warehouse_id', $warehouseId);
-            })->whereIn('account_id', [1, 2])
+            }, function ($query) {
+                $query->whereNotNull('warehouse_id')
+                    ->whereHas('warehouse', function ($q) {
+                        $q->where('status', '!=', 0);
+                    });
+            })
+            ->whereIn('account_id', [1, 2])
             ->get();
 
         $allAccountIds = $chartOfAccounts->pluck('id')->toArray();
@@ -375,7 +381,7 @@ class Journal extends Model
         foreach ($chartOfAccounts as $chartOfAccount) {
             // Mengambil saldo awal dari previousDayBalances atau fallback ke st_balance
             // Menggunakan chart_of_account_id untuk look-up di previousDayBalances
-            $initBalance = $previousDayBalances[$chartOfAccount->id];
+            $initBalance = $previousDayBalances[$chartOfAccount->id] ?? ($chartOfAccount->st_balance ?? 0.00);
             $normalBalance = $chartOfAccount->account->status ?? '';
 
             // Mengambil debit/credit hari ini dari pre-fetched arrays
