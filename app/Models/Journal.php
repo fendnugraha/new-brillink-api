@@ -98,6 +98,11 @@ class Journal extends Model
         return $this->belongsTo(Warehouse::class);
     }
 
+    public function attendances()
+    {
+        return $this->hasMany(Attendance::class, 'warehouse_id', 'warehouse_id');
+    }
+
     public function transaction()
     {
         return $this->hasMany(Transaction::class, 'invoice', 'invoice');

@@ -862,6 +862,77 @@ class JournalController extends Controller
             ->orderBy('date_issued', $request->sort ?? 'desc')
             ->get();
 
+        // 4. Lampirkan user penerima (dari tabel attendances) untuk Mutasi Kas dari Pusat (warehouse_id = 1) ke Cabang
+        $hqMutations = $journals->filter(function ($j) {
+            return $j->trx_type === 'Mutasi Kas'
+                && (int) ($j->cred?->warehouse_id ?? 0) === 1
+                && (int) ($j->debt?->warehouse_id ?? 0) > 1;
+        });
+
+        if ($hqMutations->isNotEmpty()) {
+            $targetWarehouseIds = $hqMutations
+                ->map(fn ($j) => (int) $j->debt->warehouse_id)
+                ->unique()
+                ->values()
+                ->all();
+
+            $attendanceRows = DB::table('attendances')
+                ->leftJoin('users', 'attendances.user_id', '=', 'users.id')
+                ->leftJoin('contacts', 'attendances.contact_id', '=', 'contacts.id')
+                ->whereIn('attendances.warehouse_id', $targetWarehouseIds)
+                ->whereBetween('attendances.date', [
+                    $parsedStartDate->toDateString(),
+                    $parsedEndDate->toDateString(),
+                ])
+                ->where('attendances.approval_status', '!=', 'Rejected')
+                ->select([
+                    'attendances.id',
+                    'attendances.warehouse_id',
+                    'attendances.user_id',
+                    'attendances.contact_id',
+                    'attendances.date',
+                    'attendances.time_in',
+                    'users.name as user_name',
+                    'users.role as user_role',
+                    'contacts.name as contact_name',
+                ])
+                ->orderBy('attendances.time_in', 'asc')
+                ->orderBy('attendances.id', 'asc')
+                ->get()
+                ->groupBy(fn ($row) => $row->warehouse_id.'_'.$row->date);
+
+            foreach ($hqMutations as $j) {
+                $issuedAt = Carbon::parse($j->date_issued);
+                $lookupKey = ((int) $j->debt->warehouse_id).'_'.$issuedAt->toDateString();
+                $candidates = $attendanceRows->get($lookupKey);
+
+                if ($candidates && $candidates->isNotEmpty()) {
+                    $txTime = $issuedAt->format('H:i:s');
+                    $matched = null;
+
+                    if ($txTime !== '00:00:00') {
+                        $matched = $candidates
+                            ->filter(fn ($att) => empty($att->time_in) || $att->time_in <= $txTime)
+                            ->last();
+                    }
+
+                    $matched = $matched ?? $candidates->first();
+
+                    $receiverName = ($matched->user_role === 'Super Admin' && ! empty($matched->contact_name))
+                        ? $matched->contact_name
+                        : ($matched->user_name ?? $matched->contact_name);
+
+                    if ($receiverName) {
+                        $j->setAttribute('receiver_user', [
+                            'id' => (int) $matched->user_id,
+                            'name' => $receiverName,
+                            'time_in' => $matched->time_in,
+                        ]);
+                    }
+                }
+            }
+        }
+
         return new AccountResource($journals, true, 'Successfully fetched journals');
     }
 
