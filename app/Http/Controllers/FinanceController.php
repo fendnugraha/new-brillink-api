@@ -738,30 +738,65 @@ class FinanceController extends Controller
 
     public function EmployeeRcvPayment(Request $request)
     {
-        $sisa = $this->getInvoiceValue(contactId: $request->contact_id, financeType: $request->finance_type);
-        if ($sisa <= 0) {
-            return response()->json([
-                'status' => false,
-                'message' => 'Jumlah pembayaran melebihi sisa tagihan'
-            ]);
-        }
-
-        $dateIssued = $request->date_issued ? Carbon::parse($request->date_issued) : Carbon::now();
         $request->validate(
             [
                 'contact_id' => 'required|exists:contacts,id',
-                'account_id' => 'required|exists:chart_of_accounts,id',
-                'amount' => 'required|numeric|min:0|max:' . $sisa,
-                'notes' => 'required',
+                'finance_type' => [
+                    'required',
+                    Rule::in(['EmployeeReceivable', 'InstallmentReceivable']),
+                ],
+                'account_id' => [
+                    'required',
+                    Rule::exists('chart_of_accounts', 'id')->where(function ($query) {
+                        $query->where('warehouse_id', 1)->whereIn('account_id', [1, 2]);
+                    }),
+                ],
+                'amount' => 'required|numeric|min:1',
+                'notes' => 'nullable|string|max:160',
+                'date_issued' => 'nullable|date',
             ],
             [
-                'amount.max' => 'Jumlah pembayaran melebihi sisa tagihan : ' . number_format($sisa),
+                'account_id.exists' => 'Rekening tujuan pembayaran hanya boleh menggunakan akun Kas atau Bank Pusat.',
+                'amount.min' => 'Nominal pembayaran harus lebih dari Rp 0.',
             ]
         );
 
-        $payment_nth = Finance::selectRaw('MAX(payment_nth) as payment_nth')->where('contact_id', $request->contact_id)->first()->payment_nth + 1;
-        $payment_status = $this->getInvoiceValue(contactId: $request->contact_id) == 0 ? 1 : 0;
-        $invoice_number = Finance::payment_invoice($request->contact_id);
+        $sisa = (float) $this->getInvoiceValue(
+            contactId: (int) $request->contact_id,
+            financeType: $request->finance_type
+        );
+
+        if ($sisa <= 0) {
+            return response()->json([
+                'success' => false,
+                'status' => false,
+                'message' => 'Tidak ada sisa tagihan aktif untuk karyawan ini.',
+            ], 422);
+        }
+
+        $payAmount = (float) $request->amount;
+        if ($payAmount > $sisa) {
+            return response()->json([
+                'success' => false,
+                'status' => false,
+                'message' => 'Jumlah pembayaran melebihi sisa tagihan (Rp '.number_format($sisa, 0, ',', '.').').',
+            ], 422);
+        }
+
+        $dateIssued = $request->date_issued ? Carbon::parse($request->date_issued) : Carbon::now();
+
+        $payment_nth = ((int) Finance::where('contact_id', $request->contact_id)
+            ->where('finance_type', $request->finance_type)
+            ->max('payment_nth')) + 1;
+
+        $remainingAfter = $sisa - $payAmount;
+        $payment_status = $remainingAfter <= 0 ? 1 : 0;
+        $invoice_number = Finance::payment_invoice((int) $request->contact_id);
+
+        $defaultNote = ($request->finance_type === 'InstallmentReceivable'
+            ? 'Pembayaran Manual Piutang Cicilan'
+            : 'Pembayaran Manual Piutang Karyawan').' (Ke-'.$payment_nth.')';
+        $notes = trim((string) ($request->notes ?? '')) !== '' ? trim($request->notes) : $defaultNote;
 
         DB::beginTransaction();
         try {
@@ -769,9 +804,9 @@ class FinanceController extends Controller
                 'date_issued' => $dateIssued,
                 'due_date' => $dateIssued,
                 'invoice' => $invoice_number,
-                'description' => $request->notes,
+                'description' => $notes,
                 'bill_amount' => 0,
-                'payment_amount' => $request->amount,
+                'payment_amount' => $payAmount,
                 'payment_status' => $payment_status,
                 'payment_nth' => $payment_nth,
                 'finance_type' => $request->finance_type,
@@ -783,31 +818,37 @@ class FinanceController extends Controller
             Journal::create([
                 'date_issued' => $dateIssued,
                 'invoice' => $invoice_number,
-                'description' => $request->notes,
+                'description' => $notes,
                 'debt_id' => $request->account_id,
                 'cred_id' => ChartOfAccount::EMPLOYEE_RECEIVABLE,
-                'amount' => $request->amount,
+                'amount' => $payAmount,
                 'fee_amount' => 0,
                 'status' => 1,
                 'rcv_pay' => $request->finance_type,
                 'payment_status' => $payment_status,
                 'payment_nth' => $payment_nth,
                 'user_id' => Auth::user()->id,
-                'warehouse_id' => 1
+                'warehouse_id' => 1,
             ]);
+
+            if ($dateIssued->lt(Carbon::now()->startOfDay())) {
+                Journal::_updateBalancesDirectly($dateIssued->toDateString());
+            }
 
             DB::commit();
 
             return response()->json([
                 'success' => true,
-                'message' => 'Payment created successfully'
+                'message' => 'Pembayaran piutang karyawan berhasil dicatat ke rekening Pusat.',
             ], 201);
         } catch (\Throwable $th) {
             DB::rollBack();
             Log::error($th->getMessage());
+
             return response()->json([
+                'success' => false,
                 'status' => false,
-                'message' => $th->getMessage()
+                'message' => $th->getMessage(),
             ], 500);
         }
     }
